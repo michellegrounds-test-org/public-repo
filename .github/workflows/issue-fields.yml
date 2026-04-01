@@ -1,0 +1,113 @@
+name: Sync Field Label Repro
+
+on:
+  issues:
+    types:
+      - field_added
+      - field_removed
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number to test against"
+        required: true
+        type: string
+
+permissions:
+  issues: read
+  repository-projects: read
+  contents: read
+
+jobs:
+  diagnose-field-values:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log token identity
+        run: |
+          echo "Calling GET /user to identify the token..."
+          curl -sS \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/user
+
+      - name: Determine issue number
+        id: determine-issue
+        run: |
+          ISSUE_NUMBER="${{ github.event.inputs.issue_number || github.event.issue.number }}"
+          echo "issue_number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Determined issue number: $ISSUE_NUMBER"
+
+      - name: Fetch issue field values with GITHUB_TOKEN (without API version header)
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          ISSUE_NUMBER: ${{ steps.determine-issue.outputs.issue_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Calling issue-field-values endpoint WITHOUT X-GitHub-Api-Version header..."
+          RESPONSE=$(curl -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+            -D /tmp/response-headers-no-version.txt \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$OWNER/$REPO/issues/$ISSUE_NUMBER/issue-field-values")
+          echo "Raw response body:"
+          echo "$RESPONSE"
+          HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+          echo "HTTP status code: $HTTP_STATUS"
+          echo "Response headers:"
+          cat /tmp/response-headers-no-version.txt
+          BODY=$(echo "$RESPONSE" | grep -v "HTTP_STATUS:")
+          echo "Number of field values returned:"
+          echo "$BODY" | jq '. | length'
+
+      - name: Fetch issue field values with GITHUB_TOKEN (with API version header)
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          ISSUE_NUMBER: ${{ steps.determine-issue.outputs.issue_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Calling issue-field-values endpoint WITH X-GitHub-Api-Version: 2026-03-10 header..."
+          RESPONSE=$(curl -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+            -D /tmp/response-headers-with-version.txt \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "https://api.github.com/repos/$OWNER/$REPO/issues/$ISSUE_NUMBER/issue-field-values")
+          echo "Raw response body:"
+          echo "$RESPONSE"
+          HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+          echo "HTTP status code: $HTTP_STATUS"
+          echo "Response headers:"
+          cat /tmp/response-headers-with-version.txt
+          BODY=$(echo "$RESPONSE" | grep -v "HTTP_STATUS:")
+          echo "Number of field values returned:"
+          echo "$BODY" | jq '. | length'
+
+      - name: Compare event payload vs API response
+        if: github.event_name == 'issues'
+        run: |
+          echo "Event action: ${{ github.event.action }}"
+          echo "Issue number: ${{ github.event.issue.number }}"
+          echo "Field name: ${{ github.event.issue_field.name }}"
+          echo "Field type: ${{ github.event.issue_field.field_type }}"
+          echo "Field ID: ${{ github.event.issue_field.id }}"
+          echo "Field value (single_select option name): ${{ github.event.issue_field_value.option.name }}"
+          echo "Field value (other types): ${{ github.event.issue_field_value.value }}"
+          echo "The event payload contains field data, but the REST API may return empty results. If the API returned [] above while this step shows field data, the bug is confirmed."
+
+      - name: Fetch issue field values with gh CLI
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          ISSUE_NUMBER: ${{ steps.determine-issue.outputs.issue_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Calling issue-field-values endpoint via gh CLI..."
+          gh api "/repos/$OWNER/$REPO/issues/$ISSUE_NUMBER/issue-field-values"
+
+      - name: Summary
+        run: |
+          echo "=== Diagnostic Summary ==="
+          echo "If Steps 3 and 4 returned [] but Step 5 shows field data from the event payload, this confirms the GITHUB_TOKEN cannot read issue field values via the REST API."
+          echo "If Step 4 (with API version header) returns data but Step 3 (without) doesn't, the API version header is required."
+          echo "This is likely because GITHUB_TOKEN lacks the org-level 'Issue Fields' read permission needed to resolve field definitions."
